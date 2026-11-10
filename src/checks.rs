@@ -226,8 +226,26 @@ pub fn headers(f: &Fetched) -> Section {
     sec
 }
 
+/// The cookie Domain when it widens scope to a parent of `host`
+/// (Domain=example.com set by app.example.com). The browser then sends the
+/// cookie to every subdomain of that parent, so any other site under it can
+/// read or overwrite it. A Domain equal to the host is not a parent.
+fn parent_domain<'a>(host: &str, domain: &'a str) -> Option<&'a str> {
+    let d = domain.trim().trim_start_matches('.');
+    if d.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let h = host.to_lowercase();
+    if h.ends_with(&format!(".{}", d.to_lowercase())) {
+        Some(d)
+    } else {
+        None
+    }
+}
+
 pub fn cookies(f: &Fetched, auth_cookies: &[String]) -> Section {
     let mut sec = Section::new("Cookies");
+    let host = net::host_of(&f.url);
     let cks = f.get_all("set-cookie");
     let mut seen: Vec<String> = Vec::new();
 
@@ -251,14 +269,17 @@ pub fn cookies(f: &Fetched, auth_cookies: &[String]) -> Section {
                 a.split('=').next().unwrap_or("").trim().eq_ignore_ascii_case(n)
             })
         };
-        let same_site: Option<&str> = attrs.iter().find_map(|a| {
-            let (k, v) = a.split_once('=')?;
-            if k.trim().eq_ignore_ascii_case("samesite") {
-                Some(v.trim())
-            } else {
-                None
-            }
-        });
+        let attr = |n: &str| -> Option<&str> {
+            attrs.iter().find_map(|a| {
+                let (k, v) = a.split_once('=')?;
+                if k.trim().eq_ignore_ascii_case(n) {
+                    Some(v.trim())
+                } else {
+                    None
+                }
+            })
+        };
+        let same_site = attr("samesite");
         let secure = has("secure");
         let none_ss = same_site.map(|v| v.eq_ignore_ascii_case("none")).unwrap_or(false);
 
@@ -310,6 +331,9 @@ pub fn cookies(f: &Fetched, auth_cookies: &[String]) -> Section {
                 None => "SameSite via companion cookie".to_string(),
             };
             sec.good(&format!("{label} - Secure, HttpOnly, {ss} set"));
+        }
+        if let Some(d) = attr("domain").and_then(|d| parent_domain(&host, d)) {
+            sec.bad(&format!("{label} - scoped to parent domain ({d})"));
         }
     }
 
@@ -931,6 +955,22 @@ pub fn nmap(host: &str, vulners: bool, ports: Option<&str>) -> Section {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cookie_domain_on_a_parent_is_flagged() {
+        assert_eq!(parent_domain("app.example.com", "example.com"), Some("example.com"));
+        assert_eq!(parent_domain("app.example.com", ".example.com"), Some("example.com"));
+        assert_eq!(parent_domain("a.b.example.com", "Example.COM"), Some("Example.COM"));
+    }
+
+    #[test]
+    fn cookie_domain_on_the_host_itself_is_not_a_parent() {
+        assert_eq!(parent_domain("app.example.com", "app.example.com"), None);
+        assert_eq!(parent_domain("app.example.com", ".app.example.com"), None);
+        // A suffix that is not on a label boundary is a different domain.
+        assert_eq!(parent_domain("myexample.com", "example.com"), None);
+        assert_eq!(parent_domain("10.0.0.5", "0.0.5"), None);
+    }
+
     use super::*;
 
     // Issue 2: a 404 means the path is absent, not that the method was refused.
